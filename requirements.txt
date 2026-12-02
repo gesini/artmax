@@ -4,3 +4,4 @@ plotly
 gspread
 google-auth
 supabase<3
+tzdata
