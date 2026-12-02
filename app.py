@@ -1,6 +1,8 @@
+import hmac
 import os
 import urllib.parse
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -8,7 +10,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 from supabase import Client, create_client
 
-from config import APP_NAME, LOGIN_USER, LOGIN_PASSWORD
+from config import APP_NAME
 
 # =========================
 # (Opcional) Google Sheets
@@ -34,7 +36,7 @@ sb = get_supabase()
 try:
     import gspread
     from google.oauth2.service_account import Credentials
-    HAS_SHEETS = False
+    HAS_SHEETS = True
 except Exception:
     HAS_SHEETS = False
 
@@ -291,6 +293,10 @@ def sidebar_resizer():
 # =========================================================
 # HELPERS
 # =========================================================
+def today_br() -> date:
+    """Data de hoje no fuso de São Paulo (o servidor costuma rodar em UTC)."""
+    return datetime.now(ZoneInfo("America/Sao_Paulo")).date()
+
 def month_range(year: int, month: int):
     start = date(year, month, 1)
     if month == 12:
@@ -540,12 +546,23 @@ def build_whatsapp_link(nome, tel, servico, hora="", tipo="confirmacao"):
     tel_limpo = normalize_phone(tel)
     if not tel_limpo:
         return None
-    return f"https://wa.me/55{tel_limpo}?text={urllib.parse.quote(msg)}"
+    if not (tel_limpo.startswith("55") and len(tel_limpo) >= 12):
+        tel_limpo = "55" + tel_limpo
+    return f"https://wa.me/{tel_limpo}?text={urllib.parse.quote(msg)}"
 
-def open_whatsapp(link):
-    if not link:
+def flash(msg: str, link: str | None = None, whatsapp: bool = False):
+    """Guarda a mensagem para aparecer DEPOIS do st.rerun()."""
+    st.session_state["_flash"] = {"msg": msg, "link": link, "whatsapp": whatsapp}
+
+def show_flash():
+    data = st.session_state.pop("_flash", None)
+    if not data:
         return
-    components.html(f"<script>window.open('{link}', '_blank');</script>", height=0)
+    st.success(data["msg"])
+    if data.get("link"):
+        st.link_button("💬 Abrir WhatsApp", data["link"])
+    elif data.get("whatsapp"):
+        st.warning("Sem WhatsApp válido para essa cliente.")
 
 # =========================================================
 # GOOGLE SHEETS
@@ -597,11 +614,18 @@ sidebar_resizer()
 if "auth" not in st.session_state:
     st.session_state.auth = False
 
+LOGIN_USER = str(st.secrets.get("LOGIN_USER", "")).strip().lower()
+LOGIN_PASSWORD = str(st.secrets.get("LOGIN_PASSWORD", "")).strip()
+
 if not st.session_state.auth:
     st.markdown(
         "<style>section[data-testid='stSidebar']{display:none !important;}</style>",
         unsafe_allow_html=True
     )
+
+    if not LOGIN_USER or not LOGIN_PASSWORD:
+        st.error("Login não configurado. Adicione LOGIN_USER e LOGIN_PASSWORD em .streamlit/secrets.toml (ou em Settings → Secrets no Streamlit Cloud).")
+        st.stop()
 
     st.markdown("<div class='login-wrap'><div class='login-card'>", unsafe_allow_html=True)
     st.markdown(f"<div class='login-title'>{APP_NAME}</div>", unsafe_allow_html=True)
@@ -617,7 +641,9 @@ if not st.session_state.auth:
         st.caption("")
 
     if entrar:
-        if u.strip().lower() == LOGIN_USER and s.strip() == LOGIN_PASSWORD:
+        user_ok = hmac.compare_digest(u.strip().lower().encode(), LOGIN_USER.encode())
+        pass_ok = hmac.compare_digest(s.strip().encode(), LOGIN_PASSWORD.encode())
+        if user_ok and pass_ok:
             st.session_state.auth = True
             st.rerun()
         else:
@@ -627,11 +653,12 @@ if not st.session_state.auth:
     st.stop()
 
 header()
+show_flash()
 
 if os.path.exists("assets/logo.png"):
     st.image("assets/logo.png", width=260)
 
-today = date.today()
+today = today_br()
 default_year = today.year
 default_month = today.month
 
@@ -662,7 +689,7 @@ menu = st.sidebar.radio(
         "Agenda",
         "Mensagens",
         "Checkout",
-        "gastos",
+        "Gastos",
         "Vendas",
         "Relatórios",
         "Backup",
@@ -708,7 +735,7 @@ if menu == "Dashboard":
     c1, c2 = st.columns(2)
 
     with c1:
-        st.subheader("Próximos agenda")
+        st.subheader("Próximos agendamentos")
         if df_a.empty:
             st.info("Sem agenda no período.")
         else:
@@ -757,6 +784,7 @@ elif menu == "Clientes":
     st.subheader("Clientes cadastrados")
 
     clientes_df = get_clientes_df()
+    df_show = clientes_df.copy()
     if clientes_df.empty:
         st.info("Nenhum cliente cadastrado.")
     else:
@@ -834,7 +862,7 @@ elif menu == "Agenda":
         prof = st.selectbox("Profissional", PROFISSIONAIS)
 
         c3, c4 = st.columns(2)
-        dt = c3.date_input("Data", date.today())
+        dt = c3.date_input("Data", today_br())
         hr = c4.time_input("Horário")
 
         observacao = st.text_area("Observação")
@@ -862,17 +890,14 @@ elif menu == "Agenda":
             )
 
             link = build_whatsapp_link(cli.strip(), tel.strip(), serv_final, hr.strftime("%H:%M"), "confirmacao")
-            open_whatsapp(link)
             if cliente:
                 registrar_mensagem(cliente["id"], cli.strip(), tel.strip(), "confirmacao", "Confirmação de agendamento", "enviada", dt.isoformat())
-            st.success("Agendamento registrado com sucesso.")
-            if link:
-                st.link_button("Abrir WhatsApp (se não abriu automaticamente)", link)
+            flash("Agendamento registrado com sucesso.", link, whatsapp=True)
             st.rerun()
 
     df_ag = pd.DataFrame(listar_agenda(date_iso(start_m), date_iso(end_m)).data)
 
-    st.subheader("agenda do mês")
+    st.subheader("Agenda do mês")
     if df_ag.empty:
         st.info("Nenhum agendamento neste mês.")
     else:
@@ -903,7 +928,7 @@ elif menu == "Mensagens":
     tab1, tab2, tab3 = st.tabs(["Lembretes de hoje", "Retornos sugeridos", "Histórico"])
 
     with tab1:
-        hoje = date.today().isoformat()
+        hoje = today_br().isoformat()
         df_hoje = pd.DataFrame(listar_agenda_hoje(hoje).data)
 
         if df_hoje.empty:
@@ -915,18 +940,16 @@ elif menu == "Mensagens":
                 with c1:
                     if st.button("Enviar lembrete", key=f"lem_{r['id']}"):
                         link = build_whatsapp_link(r["cliente"], r["telefone"], r["servico"], r["hora"], "lembrete")
-                        open_whatsapp(link)
                         marcar_lembrete(r["id"])
                         registrar_mensagem(r.get("cliente_id"), r["cliente"], r["telefone"], "lembrete_hoje", "Lembrete de agendamento", "enviada", r["data"])
-                        st.success("Lembrete disparado.")
+                        flash("Lembrete registrado.", link, whatsapp=True)
                         st.rerun()
                 with c2:
                     if st.button("Enviar confirmação", key=f"conf_{r['id']}"):
                         link = build_whatsapp_link(r["cliente"], r["telefone"], r["servico"], r["hora"], "confirmacao")
-                        open_whatsapp(link)
                         marcar_confirmacao(r["id"])
                         registrar_mensagem(r.get("cliente_id"), r["cliente"], r["telefone"], "confirmacao", "Confirmação de agendamento", "enviada", r["data"])
-                        st.success("Confirmação disparada.")
+                        flash("Confirmação registrada.", link, whatsapp=True)
                         st.rerun()
 
     with tab2:
@@ -935,7 +958,7 @@ elif menu == "Mensagens":
             st.info("Sem vendas registradas.")
         else:
             sugestoes = []
-            hoje_dt = date.today()
+            hoje_dt = today_br()
 
             for _, v in df_v.iterrows():
                 serv_row = get_service_row_by_name(v["servico"])
@@ -975,9 +998,8 @@ elif menu == "Mensagens":
 
                     if st.button(f"Mandar retorno para {row['cliente']} ({row['servico']})", key=f"ret_{i}"):
                         link = build_whatsapp_link(row["cliente"], tel, row["servico"], "", "retorno")
-                        open_whatsapp(link)
                         registrar_mensagem(row.get("cliente_id"), row["cliente"], tel, "retorno_procedimento", f"Retorno sugerido para {row['servico']}", "enviada", row["data_retorno"])
-                        st.success("Mensagem de retorno aberta.")
+                        flash("Retorno registrado.", link, whatsapp=True)
                         st.rerun()
 
     with tab3:
@@ -1020,7 +1042,7 @@ elif menu == "Checkout":
 
             inserir_venda(
                 cliente["id"] if cliente else None,
-                date.today().isoformat(),
+                today_br().isoformat(),
                 v_cli.strip(),
                 float(v_valor),
                 v_serv_final,
@@ -1033,24 +1055,21 @@ elif menu == "Checkout":
             # Atualiza última visita e próxima manutenção no cliente
             service_row = get_service_row_by_name(v_serv_final)
             if cliente:
-                payload_update = {"ultima_visita": date.today().isoformat()}
-                prox = next_maintenance_date(service_row, date.today()) if service_row else None
+                payload_update = {"ultima_visita": today_br().isoformat()}
+                prox = next_maintenance_date(service_row, today_br()) if service_row else None
                 if prox:
                     payload_update["proxima_manutencao"] = prox
                 sb.table("clientes").update(payload_update).eq("id", cliente["id"]).execute()
 
             link = build_whatsapp_link(v_cli.strip(), v_tel.strip(), v_serv_final, "", "agradecimento")
-            open_whatsapp(link)
             if cliente:
-                registrar_mensagem(cliente["id"], v_cli.strip(), v_tel.strip(), "agradecimento", "Mensagem pós-atendimento", "enviada", date.today().isoformat())
+                registrar_mensagem(cliente["id"], v_cli.strip(), v_tel.strip(), "agradecimento", "Mensagem pós-atendimento", "enviada", today_br().isoformat())
 
             if v_prof == "Evelyn":
-                st.success(f"Venda registrada. Comissão Evelyn: {br_money(comissao)}")
+                msg_ok = f"Venda registrada. Comissão Evelyn: {br_money(comissao)}"
             else:
-                st.success("Venda registrada.")
-
-            if link:
-                st.link_button("Abrir WhatsApp (se não abriu automaticamente)", link)
+                msg_ok = "Venda registrada."
+            flash(msg_ok, link, whatsapp=bool(v_tel.strip()))
             st.rerun()
 
     df_vm = pd.DataFrame(listar_vendas(date_iso(start_m), date_iso(end_m)).data)
@@ -1064,7 +1083,7 @@ elif menu == "Checkout":
 # =========================================================
 # gastos
 # =========================================================
-elif menu == "gastos":
+elif menu == "Gastos":
     st.subheader("Registrar despesa")
 
     with st.form("gastos_form", clear_on_submit=True):
@@ -1081,13 +1100,13 @@ elif menu == "gastos":
                 st.error("Informe um valor maior que zero.")
                 st.stop()
 
-            inserir_gasto(date.today().isoformat(), desc.strip(), float(val), categoria, obs.strip())
+            inserir_gasto(today_br().isoformat(), desc.strip(), float(val), categoria, obs.strip())
             st.success("Despesa registrada.")
             st.rerun()
 
     df_gm = pd.DataFrame(listar_gastos(date_iso(start_m), date_iso(end_m)).data)
 
-    st.subheader("gastos do mês")
+    st.subheader("Gastos do mês")
     if df_gm.empty:
         st.info("Nenhuma despesa neste mês.")
     else:
