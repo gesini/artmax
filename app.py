@@ -337,7 +337,7 @@ def get_profissionais_df() -> pd.DataFrame:
     res = sb.table("profissionais").select("*").eq("ativo", True).order("nome").execute()
     df = pd.DataFrame(res.data)
     if df.empty:
-        return pd.DataFrame([{"id": None, "nome": "Eunides"}])
+        return pd.DataFrame([{"id": None, "nome": "Eunides"}, {"id": None, "nome": "Evelyn"}])
     return df
 
 def get_servicos_df() -> pd.DataFrame:
@@ -371,6 +371,13 @@ def find_or_create_cliente(nome: str, whatsapp: str = "", observacao: str = ""):
 def get_service_row_by_name(servico_nome: str):
     res = sb.table("servicos").select("*").eq("nome", servico_nome).limit(1).execute()
     return res.data[0] if res.data else None
+
+def calc_comissao(profissional: str, servico_nome: str, valor_venda: float) -> float:
+    if profissional.strip().lower() != "evelyn":
+        return 0.0
+    srv = get_service_row_by_name(servico_nome)
+    pct = float(srv.get("comissao_evelyn") or 0) if srv else 0.0
+    return float(valor_venda) * pct
 
 # =========================================================
 # SUPABASE HELPERS
@@ -443,11 +450,13 @@ def excluir_cliente(cliente_id):
     return sb.table("clientes").delete().eq("id", cliente_id).execute()
 
 def atualizar_venda(venda_id, cliente, valor, servico, profissional, forma_pagamento="", observacao=""):
+    comissao = calc_comissao(profissional, servico, float(valor))
     payload = {
         "cliente": cliente.strip(),
         "valor": float(valor),
         "servico": servico,
         "profissional": profissional,
+        "comissao": float(comissao),
         "forma_pagamento": forma_pagamento if forma_pagamento else None,
         "observacao": observacao.strip() if observacao else None,
     }
@@ -657,7 +666,7 @@ profissionais_df = get_profissionais_df()
 servicos_df = get_servicos_df()
 clientes_df = get_clientes_df()
 
-PROFISSIONAIS = profissionais_df["nome"].dropna().tolist() if not profissionais_df.empty else ["Eunides"]
+PROFISSIONAIS = profissionais_df["nome"].dropna().tolist() if not profissionais_df.empty else ["Eunides", "Evelyn"]
 SERVICOS = servicos_df["nome"].dropna().tolist() if not servicos_df.empty else [
     "Escova", "Progressiva", "Luzes", "Tintura", "Sobrancelha", "Buço",
     "Camuflagem", "Tonalização", "Penteado", "Corte (unissex)", "Outros"
@@ -710,11 +719,15 @@ if menu == "Dashboard":
     atendimentos = len(df_v) if not df_v.empty else 0
     ticket = faturamento / atendimentos if atendimentos else 0.0
 
+    df_evelyn = df_v[df_v["profissional"].str.lower() == "evelyn"] if not df_v.empty else pd.DataFrame()
+    vendas_evelyn = float(df_evelyn["valor"].sum()) if not df_evelyn.empty else 0.0
+    comissao_evelyn = float(df_evelyn["comissao"].sum()) if not df_evelyn.empty else 0.0
+
     m1, m2, m3, m4, m5 = st.columns(5)
     m1.metric("Faturamento", br_money(faturamento))
     m2.metric("Atendimentos", atendimentos)
     m3.metric("Ticket médio", br_money(ticket))
-    m4.metric("Gastos", br_money(gastos_total))
+    m4.metric("Comissão Evelyn", br_money(comissao_evelyn))
     m5.metric("Lucro", br_money(lucro))
 
     st.markdown("---")
@@ -1025,6 +1038,7 @@ elif menu == "Checkout":
 
             v_serv_final = v_outro_serv.strip() if v_serv_base == "Outros" and v_outro_serv.strip() else v_serv_base
             cliente = find_or_create_cliente(v_cli.strip(), v_tel.strip())
+            comissao = calc_comissao(v_prof, v_serv_final, float(v_valor))
 
             inserir_venda(
                 cliente["id"] if cliente else None,
@@ -1033,7 +1047,7 @@ elif menu == "Checkout":
                 float(v_valor),
                 v_serv_final,
                 v_prof,
-                0.0,
+                float(comissao),
                 forma_pg,
                 obs.strip()
             )
@@ -1051,7 +1065,11 @@ elif menu == "Checkout":
             if cliente:
                 registrar_mensagem(cliente["id"], v_cli.strip(), v_tel.strip(), "agradecimento", "Mensagem pós-atendimento", "enviada", today_br().isoformat())
 
-            flash("Venda registrada.", link, whatsapp=bool(v_tel.strip()))
+            if v_prof == "Evelyn":
+                msg_ok = f"Venda registrada. Comissão Evelyn: {br_money(comissao)}"
+            else:
+                msg_ok = "Venda registrada."
+            flash(msg_ok, link, whatsapp=bool(v_tel.strip()))
             st.rerun()
 
     df_vm = pd.DataFrame(listar_vendas(date_iso(start_m), date_iso(end_m)).data)
@@ -1214,10 +1232,19 @@ elif menu == "Relatórios":
     total_gastos = float(df_g["valor"].sum()) if not df_g.empty else 0.0
     lucro = total_vendas - total_comissao - total_gastos
 
-    c1, c2, c3 = st.columns(3)
+    if not df_v.empty:
+        df_eve = df_v[df_v["profissional"].str.lower() == "evelyn"]
+        comissao_evelyn = float(df_eve["comissao"].sum()) if not df_eve.empty else 0.0
+        vendas_evelyn = float(df_eve["valor"].sum()) if not df_eve.empty else 0.0
+    else:
+        comissao_evelyn = 0.0
+        vendas_evelyn = 0.0
+
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric("Faturamento total", br_money(total_vendas))
-    c2.metric("Gastos", br_money(total_gastos))
-    c3.metric("Lucro do salão", br_money(lucro))
+    c2.metric("Vendas Evelyn", br_money(vendas_evelyn))
+    c3.metric("Comissão Evelyn", br_money(comissao_evelyn))
+    c4.metric("Lucro do salão", br_money(lucro))
 
     st.markdown("---")
 
